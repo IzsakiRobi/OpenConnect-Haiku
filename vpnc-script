@@ -1,0 +1,186 @@
+#!/bin/sh
+
+LOG_FILE=${VPNC_SCRIPT_LOG:-/var/log/openconnect-vpnc-script.log}
+LOG_ENABLED=${VPNC_SCRIPT_LOG_ENABLED:-0}
+RESOLV_CONF=/boot/system/settings/network/resolv.conf
+STATE_DIR=/var/run/openconnect-vpnc-script
+STATE_FILE="$STATE_DIR/$(printf '%s' "${TUNDEV:-tun0}" | sed 's/[^A-Za-z0-9_.-]/_/g')"
+
+log()
+{
+	[ "$LOG_ENABLED" = "1" ] || return 0
+	mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
+	printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG_FILE"
+}
+
+run_quiet()
+{
+	if [ "$LOG_ENABLED" = "1" ]; then
+		"$@" >> "$LOG_FILE" 2>&1
+	else
+		"$@" >/dev/null 2>&1
+	fi
+}
+
+route_add()
+{
+	log "route add $*"
+	run_quiet route add "$@" || log "route add failed: $*"
+}
+
+route_delete()
+{
+	log "route delete $*"
+	run_quiet route delete "$@" || log "route delete failed: $*"
+}
+
+prefix_to_netmask()
+{
+	case "$1" in
+		0) echo 0.0.0.0 ;;
+		8) echo 255.0.0.0 ;;
+		16) echo 255.255.0.0 ;;
+		24) echo 255.255.255.0 ;;
+		25) echo 255.255.255.128 ;;
+		26) echo 255.255.255.192 ;;
+		27) echo 255.255.255.224 ;;
+		28) echo 255.255.255.240 ;;
+		29) echo 255.255.255.248 ;;
+		30) echo 255.255.255.252 ;;
+		31) echo 255.255.255.254 ;;
+		32) echo 255.255.255.255 ;;
+		*) echo 255.255.255.0 ;;
+	esac
+}
+
+save_state()
+{
+	mkdir -p "$STATE_DIR"
+	route list | awk '/^[[:space:]]*0\.0\.0\.0[[:space:]]+0\.0\.0\.0/ { print "DEFAULT_GW=" $4; print "DEFAULT_IF=" $6; exit }' > "$STATE_FILE"
+	if [ -f "$RESOLV_CONF" ]; then
+		cp "$RESOLV_CONF" "$STATE_FILE.resolv"
+	fi
+}
+
+restore_default_route()
+{
+	[ -f "$STATE_FILE" ] || return 0
+	. "$STATE_FILE"
+	[ -n "$DEFAULT_IF" ] || return 0
+	if [ -n "$DEFAULT_GW" ] && [ "$DEFAULT_GW" != "-" ]; then
+		route_add "$DEFAULT_IF" default gw "$DEFAULT_GW"
+	else
+		route_add "$DEFAULT_IF" default
+	fi
+}
+
+set_dns()
+{
+	[ -n "$INTERNAL_IP4_DNS" ] || return 0
+	mkdir -p "$(dirname "$RESOLV_CONF")"
+	{
+		for dns in $INTERNAL_IP4_DNS; do
+			printf 'nameserver %s\n' "$dns"
+		done
+		[ -n "$CISCO_DEF_DOMAIN" ] && printf 'domain %s\n' "$CISCO_DEF_DOMAIN"
+	} > "$RESOLV_CONF"
+}
+
+restore_dns()
+{
+	if [ -f "$STATE_FILE.resolv" ]; then
+		cp "$STATE_FILE.resolv" "$RESOLV_CONF"
+		rm -f "$STATE_FILE.resolv"
+	fi
+}
+
+add_routes()
+{
+	if [ "${CISCO_SPLIT_INC:-0}" -gt 0 ]; then
+		i=0
+		while [ "$i" -lt "${CISCO_SPLIT_INC:-0}" ]; do
+			eval network=\${CISCO_SPLIT_INC_${i}_ADDR}
+			eval netmask=\${CISCO_SPLIT_INC_${i}_MASK}
+			eval masklen=\${CISCO_SPLIT_INC_${i}_MASKLEN}
+			[ -n "$netmask" ] || netmask=$(prefix_to_netmask "$masklen")
+			if [ -n "$network" ] && [ -n "$netmask" ]; then
+				route_add "$TUNDEV" inet "$network" netmask "$netmask"
+			fi
+			i=$((i + 1))
+		done
+	else
+		route_delete default
+		route_add "$TUNDEV" default
+	fi
+
+	for dns in $INTERNAL_IP4_DNS; do
+		route_add "$TUNDEV" inet "$dns" host
+	done
+}
+
+delete_routes()
+{
+	if [ "${CISCO_SPLIT_INC:-0}" -gt 0 ]; then
+		i=0
+		while [ "$i" -lt "${CISCO_SPLIT_INC:-0}" ]; do
+			eval network=\${CISCO_SPLIT_INC_${i}_ADDR}
+			eval netmask=\${CISCO_SPLIT_INC_${i}_MASK}
+			eval masklen=\${CISCO_SPLIT_INC_${i}_MASKLEN}
+			[ -n "$netmask" ] || netmask=$(prefix_to_netmask "$masklen")
+			if [ -n "$network" ] && [ -n "$netmask" ]; then
+				route_delete "$TUNDEV" inet "$network" netmask "$netmask"
+			fi
+			i=$((i + 1))
+		done
+	else
+		route_delete default
+		restore_default_route
+	fi
+
+	for dns in $INTERNAL_IP4_DNS; do
+		route_delete "$TUNDEV" inet "$dns" host
+	done
+}
+
+do_connect()
+{
+	: "${TUNDEV:=tun/0}"
+	: "${INTERNAL_IP4_MTU:=1406}"
+
+	log "connect TUNDEV=$TUNDEV IP4=$INTERNAL_IP4_ADDRESS NETMASK=$INTERNAL_IP4_NETMASK MTU=$INTERNAL_IP4_MTU DNS=$INTERNAL_IP4_DNS SPLIT_COUNT=${CISCO_SPLIT_INC:-0}"
+	save_state
+
+	if [ -n "$INTERNAL_IP4_ADDRESS" ]; then
+		run_quiet ifconfig "$TUNDEV" inet "$INTERNAL_IP4_ADDRESS" \
+			"${INTERNAL_IP4_NETMASK:-255.255.255.255}" mtu "$INTERNAL_IP4_MTU" up \
+			|| log "ifconfig failed for $TUNDEV"
+	fi
+
+	add_routes
+	set_dns
+}
+
+do_disconnect()
+{
+	: "${TUNDEV:=tun/0}"
+	log "disconnect TUNDEV=$TUNDEV"
+
+	delete_routes
+	restore_dns
+	rm -f "$STATE_FILE"
+
+	if [ -n "$INTERNAL_IP4_ADDRESS" ]; then
+		run_quiet ifconfig --delete "$TUNDEV" inet "$INTERNAL_IP4_ADDRESS" \
+			|| log "ifconfig delete failed for $TUNDEV $INTERNAL_IP4_ADDRESS"
+	fi
+	run_quiet ifconfig "$TUNDEV" down || log "ifconfig down failed for $TUNDEV"
+}
+
+case "$reason" in
+	pre-init) log "pre-init TUNDEV=$TUNDEV" ;;
+	connect|reconnect) do_connect ;;
+	disconnect) do_disconnect ;;
+	*) log "ignored reason=$reason TUNDEV=$TUNDEV" ;;
+esac
+
+exit 0
